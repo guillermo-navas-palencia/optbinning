@@ -675,6 +675,40 @@ def test_binning_transform_params():
         X_transform = process.fit_transform(X[:, :3], y)
 
 
+def test_binning_transform_params_indices_mix():
+    # A per-variable metric override combined with a call-level
+    # metric="indices" request must raise instead of silently truncating the
+    # override metric (e.g. WoE) into a plausible yet incorrect bin index.
+    # See GH #447.
+    btp = {variable_names[0]: {"metric": "woe"}}
+
+    process = BinningProcess(variable_names[:3],
+                             binning_transform_params=btp)
+    process.fit(X[:, :3], y)
+
+    with raises(ValueError):
+        process.transform(X[:, :3], metric="indices")
+
+
+def test_binning_transform_params_indices_mix_disk():
+    # Same incompatibility as test_binning_transform_params_indices_mix but
+    # through transform_disk, whose mixed-metric check runs before any chunk
+    # is read or written. See GH #447.
+    input_parquet = "tests/data/breast_cancer.parquet"
+    output_csv = "tests/results/breast_cancer_indices_mix.csv"
+
+    btp = {variable_names[0]: {"metric": "woe"}}
+    process = BinningProcess(variable_names, binning_transform_params=btp)
+    process.fit_disk(input_path=input_parquet, target="target")
+
+    with raises(ValueError):
+        process.transform_disk(input_path=input_parquet,
+                               output_path=output_csv, chunksize=1000,
+                               metric="indices")
+
+    assert not os.path.exists(output_csv)
+
+
 def test_binning_transform_params_no_leak():
     # A per-variable override in binning_transform_params must not leak
     # into the next variable's default. See GH #355.

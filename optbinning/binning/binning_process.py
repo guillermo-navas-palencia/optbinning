@@ -1624,6 +1624,19 @@ class BinningProcess(Base, TransformerMixin, BaseEstimator,
                 if "bins" in metrics:
                     raise ValueError(
                         "metric 'bins' cannot be mixed with numeric metrics.")
+
+                if metric == "indices":
+                    # The indices output must contain actual bin indices, but
+                    # the output array is allocated as integer, so writing a
+                    # per-variable metric (e.g. WoE) would silently truncate
+                    # it into a plausible yet incorrect bin index. This is
+                    # why Scorecard.transform removes binning_transform_params
+                    # before requesting indices. See GH #447.
+                    raise ValueError(
+                        "metric 'indices' cannot be mixed with per-variable "
+                        "transform metrics. Either remove the per-variable "
+                        "'metric' from binning_transform_params or call "
+                        "transform without requesting 'indices'.")
             else:
                 base_metric = metrics.pop()
 
@@ -1725,6 +1738,16 @@ class BinningProcess(Base, TransformerMixin, BaseEstimator,
                 if "bins" in metrics:
                     raise ValueError(
                         "metric 'bins' cannot be mixed with numeric metrics.")
+
+                if metric == "indices":
+                    # Same check as _transform(): the integer-valued indices
+                    # output cannot host a per-variable metric without
+                    # silently truncating it. See GH #447.
+                    raise ValueError(
+                        "metric 'indices' cannot be mixed with per-variable "
+                        "transform metrics. Either remove the per-variable "
+                        "'metric' from binning_transform_params or call "
+                        "transform without requesting 'indices'.")
             else:
                 base_metric = metrics.pop()
 

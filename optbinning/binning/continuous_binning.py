@@ -60,7 +60,8 @@ def _check_parameters(
     special_codes: npt.NDArray | dict | list | None,
     split_digits: int | None,
     time_limit: int,
-    verbose: bool
+    verbose: bool,
+    prebinning_estimator=None
 ) -> None:
 
     if not isinstance(name, str):
@@ -226,6 +227,16 @@ class ContinuousOptimalBinning(OptimalBinning):
         .. versionadded:: 1.1.0
            Set ``dtype=None`` to opt into automatic dtype detection.
 
+    prebinning_estimator : estimator or None, optional (default=None)
+        Custom numerical candidate-split provider. A fresh sklearn clone is
+        fitted with clean one-dimensional ``x``, ``y`` and ``sample_weight``;
+        it must expose finite, strictly increasing interior ``splits_`` with
+        at most ``max_n_prebins - 1`` entries. Overrides ``prebinning_method``.
+        Missing and special values are excluded before fitting. Built-in
+        ``min_prebin_size`` is not applied by the provider; final bin-size
+        constraints still apply. Incompatible with categorical inputs,
+        user splits and extra prebinning keyword arguments.
+
     prebinning_method : str, optional (default="cart")
         The pre-binning method. Supported methods are "cart" for a CART
         decision tree, "quantile" to generate prebins with approximately same
@@ -384,12 +395,14 @@ class ContinuousOptimalBinning(OptimalBinning):
         split_digits: int | None = None,
         time_limit: int = 100,
         verbose: bool = False,
+        prebinning_estimator=None,
         **prebinning_kwargs
     ) -> None:
 
         self.name = name
         self.dtype = dtype
         self.prebinning_method = prebinning_method
+        self.prebinning_estimator = prebinning_estimator
         self.solver = "cp"
 
         self.max_n_prebins = max_n_prebins
@@ -658,12 +671,14 @@ class ContinuousOptimalBinning(OptimalBinning):
             logger.info("Optimal binning started.")
             logger.info("Options: check parameters.")
 
-        _check_parameters(**self.get_params())
+        _check_parameters(**self.get_params(deep=False))
 
         if self.dtype is None:
             self._dtype = _check_variable_dtype(pd.Series(x))
         else:
             self._dtype = self.dtype
+
+        self._check_prebinning_estimator()
 
         # Pre-processing
         if self.verbose:
@@ -804,8 +819,11 @@ class ContinuousOptimalBinning(OptimalBinning):
                         .format(self._time_prebinning))
 
         # Optimization
+        single_bin_count = None
+        if self.prebinning_estimator is not None and len(n_records) <= 1:
+            single_bin_count = len(x_clean)
         self._fit_optimizer(splits, n_records, w_sums, w_ssums, w_n_records,
-                            w2)
+                            w2, single_bin_count=single_bin_count)
 
         # Post-processing
         if self.verbose:
@@ -922,23 +940,12 @@ class ContinuousOptimalBinning(OptimalBinning):
         w_ssums: np.ndarray,
         w_n_records: np.ndarray,
         w2: np.ndarray,
+        single_bin_count: int | None = None,
     ) -> None:
         if self.verbose:
             logger.info("Optimizer started.")
 
         time_init = time.perf_counter()
-
-        if len(n_records) <= 1:
-            self._status = "OPTIMAL"
-            self._splits_optimal = splits
-            self._solution = np.zeros(len(splits)).astype(bool)
-
-            if self.verbose:
-                logger.warning("Optimizer: {} bins after pre-binning."
-                               .format(len(n_records)))
-                logger.warning("Optimizer: solver not run.")
-                logger.info("Optimizer terminated. Time: 0s")
-            return
 
         if self.min_bin_size is not None:
             min_bin_size = int(np.ceil(self.min_bin_size * self._n_samples))
@@ -949,6 +956,21 @@ class ContinuousOptimalBinning(OptimalBinning):
             max_bin_size = int(np.ceil(self.max_bin_size * self._n_samples))
         else:
             max_bin_size = self.max_bin_size
+
+        if len(n_records) <= 1:
+            self._status = "OPTIMAL"
+            if single_bin_count is not None:
+                self._status = self._single_prebin_status(
+                    single_bin_count, min_bin_size, max_bin_size)
+            self._splits_optimal = splits
+            self._solution = np.zeros(len(splits)).astype(bool)
+
+            if self.verbose:
+                logger.warning("Optimizer: {} bins after pre-binning."
+                               .format(len(n_records)))
+                logger.warning("Optimizer: solver not run.")
+                logger.info("Optimizer terminated. Time: 0s")
+            return
 
         # Monotonic trend
         trend_change = None

@@ -16,6 +16,7 @@ import numpy as np
 import pandas as pd
 import numpy.typing as npt
 
+from sklearn.base import clone
 from sklearn.utils import check_array
 
 from ..information import solver_statistics
@@ -65,7 +66,8 @@ def _check_parameters(name, dtype, prebinning_method, solver, divergence,
                       max_pvalue_policy, gamma, outlier_detector,
                       outlier_params, class_weight, cat_cutoff, cat_unknown,
                       user_splits, user_splits_fixed, special_codes,
-                      split_digits, mip_solver, time_limit, verbose):
+                      split_digits, mip_solver, time_limit, verbose,
+                      prebinning_estimator=None):
 
     if not isinstance(name, str):
         raise TypeError("name must be a string.")
@@ -288,6 +290,16 @@ class OptimalBinning(BaseOptimalBinning):
         .. versionadded:: 1.1.0
            Set ``dtype=None`` to opt into automatic dtype detection.
 
+    prebinning_estimator : estimator or None, optional (default=None)
+        Custom numerical candidate-split provider. A fresh sklearn clone is
+        fitted with clean one-dimensional ``x``, ``y`` and ``sample_weight``;
+        it must expose finite, strictly increasing interior ``splits_`` with
+        at most ``max_n_prebins - 1`` entries. Overrides ``prebinning_method``.
+        Missing and special values are excluded before fitting. Built-in
+        ``min_prebin_size`` is not applied by the provider; final bin-size
+        constraints still apply. Incompatible with categorical inputs,
+        user splits and extra prebinning keyword arguments.
+
     prebinning_method : str, optional (default="cart")
         The pre-binning method. Supported methods are "cart" for a CART
         decision tree, "mdlp" for Minimum Description Length Principle (MDLP),
@@ -507,12 +519,14 @@ class OptimalBinning(BaseOptimalBinning):
         mip_solver: str = "bop",
         time_limit: float = 100,
         verbose: bool = False,
+        prebinning_estimator=None,
         **prebinning_kwargs: Any,
     ) -> None:
 
         self.name = name
         self.dtype = dtype
         self.prebinning_method = prebinning_method
+        self.prebinning_estimator = prebinning_estimator
         self.solver = solver
         self.divergence = divergence
 
@@ -800,12 +814,14 @@ class OptimalBinning(BaseOptimalBinning):
             logger.info("Optimal binning started.")
             logger.info("Options: check parameters.")
 
-        _check_parameters(**self.get_params())
+        _check_parameters(**self.get_params(deep=False))
 
         if self.dtype is None:
             self._dtype = _check_variable_dtype(pd.Series(x))
         else:
             self._dtype = self.dtype
+
+        self._check_prebinning_estimator()
 
         # Pre-processing
         if self.verbose:
@@ -948,8 +964,11 @@ class OptimalBinning(BaseOptimalBinning):
                         .format(self._time_prebinning))
 
         # Optimization
-        self._fit_optimizer(
-            splits, n_nonevent, n_event, w_n_nonevent, w_n_event)
+        single_bin_counts = None
+        if self.prebinning_estimator is not None and len(n_nonevent) <= 1:
+            single_bin_counts = target_info_samples(y=y_clean, sw=[])
+        self._fit_optimizer(splits, n_nonevent, n_event, w_n_nonevent,
+                            w_n_event, single_bin_counts=single_bin_counts)
 
         # Post-processing
         if self.verbose:
@@ -1030,43 +1049,74 @@ class OptimalBinning(BaseOptimalBinning):
 
         return self
 
+    def _check_prebinning_estimator(self):
+        if hasattr(self, "prebinning_estimator_"):
+            del self.prebinning_estimator_
+        if self.prebinning_estimator is None:
+            return
+        if (self._dtype != "numerical" or self.user_splits is not None
+                or self.user_splits_fixed is not None
+                or self.prebinning_kwargs):
+            raise ValueError("prebinning_estimator requires numerical data, "
+                             "no user splits or prebinning kwargs.")
+        if not callable(getattr(self.prebinning_estimator, "fit", None)):
+            raise TypeError("prebinning_estimator must implement fit.")
+
     def _fit_prebinning(self, x, y, y_missing, x_special, y_special, y_others,
                         sw_clean=None, sw_missing=None,
                         sw_special=None, sw_others=None):
 
         min_bin_size = int(np.ceil(self.min_prebin_size * self._n_samples))
 
-        prebinning = PreBinning(method=self.prebinning_method,
-                                n_bins=self.max_n_prebins,
-                                min_bin_size=min_bin_size,
-                                problem_type=self._problem_type,
-                                **self.prebinning_kwargs
-                                ).fit(x, y, sw_clean)
+        if getattr(self, "prebinning_estimator", None) is None:
+            prebinning = PreBinning(method=self.prebinning_method,
+                                    n_bins=self.max_n_prebins,
+                                    min_bin_size=min_bin_size,
+                                    problem_type=self._problem_type,
+                                    **self.prebinning_kwargs
+                                    ).fit(x, y, sw_clean)
+            splits = prebinning.splits
+        else:
+            # Isolate the provider and its inputs.
+            provider = clone(self.prebinning_estimator)
+            provider.fit(np.array(x, copy=True), np.array(y, copy=True),
+                         sample_weight=(None if sw_clean is None else
+                                        np.array(sw_clean, copy=True)))
+            if not hasattr(provider, "splits_"):
+                raise ValueError("prebinning_estimator must expose splits_.")
+            splits = np.asarray(provider.splits_, dtype=float)
+            if (splits.ndim != 1 or not np.all(np.isfinite(splits))
+                    or np.any(np.diff(splits) <= 0)
+                    or len(splits) >= self.max_n_prebins
+                    or (len(splits) and (not len(x)
+                        or splits[0] <= np.min(x)
+                        or splits[-1] >= np.max(x)))):
+                raise ValueError("Provider splits_ must be finite, strictly "
+                                 "increasing interior cuts with at most "
+                                 "max_n_prebins - 1 entries.")
+            self.prebinning_estimator_ = provider
 
-        return self._prebinning_refinement(prebinning.splits, x, y, y_missing,
+        return self._prebinning_refinement(splits, x, y, y_missing,
                                            x_special, y_special, y_others,
                                            sw_clean, sw_missing, sw_special,
                                            sw_others)
 
+    def _single_prebin_status(self, support, min_size, max_size,
+                              class_bounds=()):
+        """Check final-bin bounds when a custom provider leaves one bin."""
+        bounds = ((1, self.min_n_bins, self.max_n_bins),
+                  (support, min_size, max_size), *class_bounds)
+        feasible = all((lower is None or value >= lower) and
+                       (upper is None or value <= upper)
+                       for value, lower, upper in bounds)
+        return "OPTIMAL" if feasible else "INFEASIBLE"
+
     def _fit_optimizer(self, splits, n_nonevent, n_event,
-                       w_n_nonevent, w_n_event):
+                       w_n_nonevent, w_n_event, single_bin_counts=None):
         if self.verbose:
             logger.info("Optimizer started.")
 
         time_init = time.perf_counter()
-
-        if len(n_nonevent) <= 1:
-            self._status = "OPTIMAL"
-            self._splits_optimal = splits
-            self._solution = np.zeros(len(splits), dtype=bool)
-
-            if self.verbose:
-                logger.warning("Optimizer: {} bins after pre-binning."
-                               .format(len(n_nonevent)))
-                logger.warning("Optimizer: solver not run.")
-
-                logger.info("Optimizer terminated. Time: 0s")
-            return
 
         # Min/max number of bins
         if self.min_bin_size is not None:
@@ -1094,6 +1144,25 @@ class OptimalBinning(BaseOptimalBinning):
         else:
             min_bin_n_nonevent = self.min_bin_n_nonevent
             min_bin_n_event = self.min_bin_n_event
+
+        if len(n_nonevent) <= 1:
+            self._status = "OPTIMAL"
+            if single_bin_counts is not None:
+                ne, e = single_bin_counts
+                self._status = self._single_prebin_status(
+                    ne + e, min_bin_size, max_bin_size,
+                    ((ne, min_bin_n_nonevent, self.max_bin_n_nonevent),
+                     (e, min_bin_n_event, self.max_bin_n_event)))
+            self._splits_optimal = splits
+            self._solution = np.zeros(len(splits), dtype=bool)
+
+            if self.verbose:
+                logger.warning("Optimizer: {} bins after pre-binning."
+                               .format(len(n_nonevent)))
+                logger.warning("Optimizer: solver not run.")
+
+                logger.info("Optimizer terminated. Time: 0s")
+            return
 
         # Monotonic trend
         trend_change = None

@@ -589,6 +589,36 @@ def test_missing_metrics():
     assert scorecard.table()['Points'].iloc[-1] == approx(0, rel=1e-6)
 
 
+@mark.parametrize("metric_special, metric_missing",
+                  [(0, 0), (-0.5, 0.25), ("empirical", "empirical")])
+def test_fitted_metrics(metric_special, metric_missing, tmp_path):
+    data = load_breast_cancer()
+    variable_names = list(data.feature_names[:3])
+    X = pd.DataFrame(data.data[:, :3], columns=variable_names)
+
+    scorecard = Scorecard(binning_process=BinningProcess(variable_names),
+                          estimator=LogisticRegression())
+
+    with raises(NotFittedError):
+        scorecard.metric_special_
+
+    with raises(NotFittedError):
+        scorecard.metric_missing_
+
+    scorecard.fit(X, data.target, metric_special=metric_special,
+                  metric_missing=metric_missing)
+
+    path = str(tmp_path / "scorecard.pkl")
+    scorecard.save(path)
+
+    for card in (scorecard, Scorecard.load(path)):
+        assert card.metric_special_ == metric_special
+        assert card.metric_missing_ == metric_missing
+
+    with raises(AttributeError):
+        scorecard.metric_special_ = 1
+
+
 def test_per_variable_metric_special():
     data = load_breast_cancer()
     variable_names = ['mean radius', 'mean texture', 'mean perimeter']

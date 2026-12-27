@@ -250,6 +250,18 @@ class Scorecard(Base, BaseEstimator):
 
     intercept_ : float
         The intercept if ``intercept_based=True``.
+
+    metric_special_ : float or str
+        The ``metric_special`` passed to ``fit``. A per-variable value in
+        ``binning_process_.binning_transform_params`` takes precedence.
+
+        .. versionadded:: 1.2.0
+
+    metric_missing_ : float or str
+        The ``metric_missing`` passed to ``fit``. A per-variable value in
+        ``binning_process_.binning_transform_params`` takes precedence.
+
+        .. versionadded:: 1.2.0
     """
     def __init__(
         self,
@@ -806,3 +818,27 @@ class Scorecard(Base, BaseEstimator):
             metric_special=metric_special, metric_missing=metric_missing)
 
         return X_t
+
+    @property
+    def metric_special_(self) -> float | str:
+        """Metric value for special codes used in ``fit``.
+
+        Returns
+        -------
+        metric_special : float or str
+        """
+        self._check_is_fitted()
+
+        return self._metric_special
+
+    @property
+    def metric_missing_(self) -> float | str:
+        """Metric value for missing values used in ``fit``.
+
+        Returns
+        -------
+        metric_missing : float or str
+        """
+        self._check_is_fitted()
+
+        return self._metric_missing

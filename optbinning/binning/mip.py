@@ -45,11 +45,12 @@ class BinningMIP:
         self._n = None
         self._x = None
 
-    def build_model(self, divergence, n_nonevent, n_event, trend_change):
+    def build_model(self, divergence, n_nonevent, n_event,
+                    w_n_nonevent, w_n_event, trend_change):
         # Parameters
         [D, V, pvalue_violation_indices,
          min_diff_violation_indices] = model_data(
-            divergence, n_nonevent, n_event, self.max_pvalue,
+            divergence, w_n_nonevent, w_n_event, self.max_pvalue,
             self.max_pvalue_policy, self.min_event_rate_diff)
 
         n = len(n_nonevent)
@@ -288,7 +289,6 @@ class BinningMIP:
                     solver.Sum([(D[i][j] - D[i][j + 1]) * x[i, j]
                                 for j in range(i)]) <= 0)
 
-
     def add_constraint_monotonic_descending(self, solver, n, D, x):
         for i in range(1, n):
             for z in range(i):
@@ -298,7 +298,6 @@ class BinningMIP:
                     1 - (D[z][z] - 1) * x[z, z] -
                     solver.Sum([(D[z][j] - D[z][j+1]) * x[z, j]
                                 for j in range(z)]) <= 0)
-
 
     def add_constraint_monotonic_concave(self, solver, n, D, x):
         for i in range(2, n):
@@ -378,7 +377,6 @@ class BinningMIP:
                     solver.Sum([(D[i][j] - D[i][j + 1]) * x[i, j]
                                 for j in range(i)]) <= 0)
 
-
         for i in range(tc, n):
             for z in range(tc, i):
                 solver.Add(
@@ -387,7 +385,6 @@ class BinningMIP:
                     1 - (D[z][z] - 1) * x[z, z] -
                     solver.Sum([(D[z][j] - D[z][j+1]) * x[z, j]
                                 for j in range(z)]) <= 0)
-
 
     def add_constraint_monotonic_valley_heuristic(self, solver, n, D, x, tc):
         for i in range(1, tc):
@@ -399,7 +396,6 @@ class BinningMIP:
                     solver.Sum([(D[z][j] - D[z][j+1]) * x[z, j]
                                 for j in range(z)]) <= 0)
 
-
         for i in range(tc, n):
             for z in range(tc, i):
                 solver.Add(
@@ -408,7 +404,6 @@ class BinningMIP:
                     D[z][z] * x[z, z] - 1 - (D[i][i] - 1) * x[i, i] -
                     solver.Sum([(D[i][j] - D[i][j + 1]) * x[i, j]
                                 for j in range(i)]) <= 0)
-
 
     def add_constraint_violation(self, solver, x, violation_indices):
         for (i, j), (z, l) in violation_indices:

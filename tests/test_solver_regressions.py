@@ -1,4 +1,5 @@
-"""Small counterexamples to invalid binning model constraints."""
+"""Check monotone partitions with tight size and class bounds."""
+
 import numpy as np
 import pytest
 
@@ -6,105 +7,99 @@ from optbinning.binning.cp import BinningCP
 from optbinning.binning.mip import BinningMIP
 
 
-@pytest.mark.parametrize("solver", ["cp", "mip"])
-@pytest.mark.parametrize("trend,turn", [
-    ("ascending", None), ("descending", None),
-    ("peak_heuristic", 0), ("valley_heuristic", 6)])
-def test_monotonic_pruning_preserves_valid_partition(solver, trend, turn):
-    ne = np.array([3, 11, 16, 4, 10, 3, 6])
-    e = np.array([18, 4, 16, 6, 17, 15, 1])
-    if trend == "ascending":
-        ne, e = ne[::-1], e[::-1]
+def _solve(solver, trend, ne, e, w_ne, w_e, turn=None):
     args = (trend, 1, 4, 10, 100, 3, 60, 3, 60, 0,
             None, "consecutive", 0, None)
     model = (BinningCP(*args, 5) if solver == "cp" else
              BinningMIP(*args, "cbc", 5))
-    model.build_model("iv", ne, e, turn)
+    model.build_model("iv", ne, e, w_ne, w_e, turn)
     status, cuts = model.solve()
+    return status, tuple(np.flatnonzero(cuts) + 1), model
+
+
+@pytest.mark.parametrize("solver", ["cp", "mip"])
+@pytest.mark.parametrize("trend,turn,expected", [
+    ("peak_heuristic", 0, (2, 7)),
+    ("valley_heuristic", 6, (1, 2, 7)),
+])
+def test_monotonic_heuristic(solver, trend, turn, expected):
+    ne = np.array([3, 11, 16, 4, 10, 3, 6])
+    e = np.array([18, 4, 16, 6, 17, 15, 1])
+    status, ends, _ = _solve(solver, trend, ne, e, ne, e, turn)
     assert status == "OPTIMAL"
-    # These feasible boundaries were excluded by monotonic preprocessing.
-    expected = ([5, 7] if trend == "ascending" else
-                [1, 2, 7] if trend == "valley_heuristic" else [2, 7])
-    assert (np.flatnonzero(cuts) + 1).tolist() == expected
-    groups = np.split(np.arange(7), np.flatnonzero(cuts)[:-1] + 1)
-    rates = []
-    for ids in groups:
-        a, b = ne[ids].sum(), e[ids].sum()
-        assert 3 <= a <= 60 and 3 <= b <= 60 and 10 <= a + b <= 100
-        rates.append(b / (a + b))
-    differences = np.diff(rates)
-    if trend == "ascending":
-        assert (differences >= 0).all()
-    elif trend == "valley_heuristic":
-        assert differences[0] <= 0 <= differences[1]
-    else:
-        assert (differences <= 0).all()
+    assert ends == expected
 
 
-def _enumerated_monotonic_partitions(ne, e, trend, scaled):
-    """Independent finite-grid oracle, using raw counts rather than model data."""
+def _feasible_partitions(ne, e, w_ne, w_e, trend, scaled):
     feasible = {}
     for mask in range(1 << (len(e) - 1)):
         ends = [i + 1 for i in range(len(e) - 1) if mask & (1 << i)]
         ends.append(len(e))
         if len(ends) > 4:
             continue
+
         start = 0
-        rates, objective = [], 0
+        objective = 0
+        rates = []
         for end in ends:
-            a, b = int(ne[start:end].sum()), int(e[start:end].sum())
+            a, b = ne[start:end].sum(), e[start:end].sum()
             if not (3 <= a <= 60 and 3 <= b <= 60 and 10 <= a + b <= 100):
                 break
-            rate = b / (a + b)
-            p, q = b / e.sum(), a / ne.sum()
-            value = (p - q) * np.log(p / q)
+
+            wa, wb = w_ne[start:end].sum(), w_e[start:end].sum()
+            p, q = wb / w_e.sum(), wa / w_ne.sum()
+            iv = (p - q) * np.log(p / q)
+            rate = wb / (wa + wb)
             rates.append(int(1e6 * rate) if scaled else rate)
-            objective += int(1e6 * value) if scaled else value
+            objective += int(1e6 * iv) if scaled else iv
             start = end
         else:
-            differences = np.diff(rates)
-            valid = (np.all(differences >= 0) if trend == 'ascending'
-                     else np.all(differences <= 0))
+            if trend == "ascending":
+                valid = np.all(np.diff(rates) >= 0)
+            else:
+                valid = np.all(np.diff(rates) <= 0)
             if valid:
                 feasible[tuple(ends)] = objective
     return feasible
 
 
-@pytest.mark.parametrize('solver', ['cp', 'mip'])
-@pytest.mark.parametrize('trend', ['ascending', 'descending'])
-@pytest.mark.parametrize('case', ['counterexample', 'ties', 0, 1, 2, 3])
-def test_monotonic_optimum_matches_exhaustive_partitions(solver, trend, case):
-    if case == 'counterexample':
-        ne = np.array([3, 11, 16, 4, 10, 3, 6])
-        e = np.array([18, 4, 16, 6, 17, 15, 1])
-        if trend == 'ascending':
-            ne, e = ne[::-1], e[::-1]
-    elif case == 'ties':
+@pytest.mark.parametrize("solver", ["cp", "mip"])
+@pytest.mark.parametrize("trend", ["ascending", "descending"])
+@pytest.mark.parametrize("case", [
+    "tight", "suboptimal", "weighted", "ties", 0, 1, 2, 3])
+def test_monotonic_optimum(solver, trend, case):
+    ne = np.array([3, 11, 16, 4, 10, 3, 6])
+    e = np.array([18, 4, 16, 6, 17, 15, 1])
+    if case == "suboptimal":
+        ne = np.array([15, 19, 18, 11])
+        e = np.array([19, 20, 20, 2])
+    elif case == "ties":
         ne = e = np.full(5, 5)
-    else:
-        rng = np.random.default_rng(case)
-        ne, e = rng.integers(1, 20, size=(2, 5))
-    feasible = _enumerated_monotonic_partitions(ne, e, trend, solver == 'cp')
-    args = (trend, 1, 4, 10, 100, 3, 60, 3, 60, 0,
-            None, 'consecutive', 0, None)
-    model = (BinningCP(*args, 5) if solver == 'cp'
-             else BinningMIP(*args, 'cbc', 5))
-    model.build_model('iv', ne, e, None)
-    status, cuts = model.solve()
+    elif isinstance(case, int):
+        ne, e = np.random.default_rng(case).integers(1, 20, size=(2, 5))
+    if trend == "ascending" and case in ("tight", "suboptimal", "weighted"):
+        ne, e = ne[::-1], e[::-1]
+    w_ne, w_e = ne, e
+    if case == "weighted":
+        # Raw counts set support, weighted masses set rates and IV.
+        w_ne, w_e = ne / 4, e / 2
+        ne = e = np.full(7, 10)
+
+    feasible = _feasible_partitions(ne, e, w_ne, w_e, trend, solver == "cp")
+    if case == "tight":
+        expected = (5, 7) if trend == "ascending" else (2, 7)
+        assert list(feasible) == [expected]
+
+    status, selected, model = _solve(solver, trend, ne, e, w_ne, w_e)
     if not feasible:
-        assert status == 'INFEASIBLE'
+        assert status == "INFEASIBLE"
         return
-    assert status == 'OPTIMAL'
-    selected = tuple(np.flatnonzero(cuts) + 1)
+    assert status == "OPTIMAL"
     assert selected in feasible
-    # Equal optima may have different cuts. CP uses the integer-scaled IV;
-    # MIP uses unscaled IV, so each is checked against its own objective.
     optimum = max(feasible.values())
-    if solver == 'cp':
+    if solver == "cp":
         assert feasible[selected] == optimum
-        # The solver reports the integer objective through a floating API.
-        assert model.solver_.ObjectiveValue() == pytest.approx(
+        assert model.solver_.objective_value == pytest.approx(
             optimum, rel=0, abs=1e-7)
     else:
-        assert feasible[selected] == pytest.approx(
-            optimum, rel=1e-8, abs=1e-9)
+        assert feasible[selected] == pytest.approx(optimum, rel=1e-8, abs=1e-9)
